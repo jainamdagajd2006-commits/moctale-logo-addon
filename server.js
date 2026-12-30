@@ -32,7 +32,7 @@ app.use((req, res, next) => {
 app.get("/manifest.json", (req, res) => {
     res.json({
         id: "community.moctale.logo.meter",
-        version: "1.6.0",
+        version: "1.6.1",
         name: "Moctale Logo Meter",
         description: "Overlays a Moctale Meter arc below logos (wide on TV/PC, compact large card on phones) with clickable Moctale links.",
         resources: ["meta"],
@@ -42,20 +42,31 @@ app.get("/manifest.json", (req, res) => {
     });
 });
 
-function isPhoneClient(req) {
+function isDesktopOrTvUa(ua) {
+    return /windows|macintosh|x11|cros|electron|aft[a-z0-9]+|amazon|fire\s*tv|fire\s*os|android\s*tv|google\s*tv|smart\s*tv|shield|mibox|bravia|chromecast|\btv\b/i.test(ua);
+}
+
+// Logo endpoint: strictly triggers phone 2x2 card for Stremio Android Mobile (ktor-client) / mobile browsers
+function isPhoneLogoClient(req) {
     const mode = String(req.query.mode || "").toLowerCase();
     if (mode === "phone") return true;
     if (mode === "tv" || mode === "desktop") return false;
 
     const ua = String(req.get("user-agent") || "");
-    if (!ua) return false;
+    if (!ua || isDesktopOrTvUa(ua)) return false;
+    return /ktor-client|android|mobile|iphone|ipad|ios/i.test(ua);
+}
 
-    // Never trigger phone mode on PC, browsers on desktop, Fire TV, or Android TV
-    if (/windows|macintosh|x11|cros|electron|aft[a-z0-9]+|amazon|fire\s*tv|fire\s*os|android\s*tv|google\s*tv|smart\s*tv|shield|mibox|bravia|chromecast|\btv\b/i.test(ua)) {
-        return false;
-    }
+// Meta endpoint: native Stremio mobile sends blank UA (""); desktop/PC always sends Mozilla/5.0 (Windows...)
+function isMobileMetaClient(req) {
+    const mode = String(req.query.mode || "").toLowerCase();
+    if (mode === "phone") return true;
+    if (mode === "tv" || mode === "desktop") return false;
 
-    return /android|mobile|iphone|ipad|ios/i.test(ua);
+    const ua = String(req.get("user-agent") || "").trim();
+    if (!ua) return true;
+    if (isDesktopOrTvUa(ua)) return false;
+    return /ktor-client|android|mobile|iphone|ipad|ios/i.test(ua);
 }
 
 function normalizeTitle(str) {
@@ -380,11 +391,11 @@ function buildBadgeSVG(data) {
     return { svg, boxW, boxH };
 }
 
-// Compact large 2x2 card strictly for portrait phone screens
+// Compact large 2x2 card strictly for portrait phone screens (ktor-client)
 function buildPhoneBadgeSVG(data) {
-    const boxH = 196;
+    const boxH = 204;
     const arcCx = 94;
-    const arcCy = 112;
+    const arcCy = 114;
     const arcR = 60;
     const arcPath = `M ${arcCx - arcR} ${arcCy} A ${arcR} ${arcR} 0 0 1 ${arcCx + arcR} ${arcCy}`;
     const arcLen = Math.PI * arcR;
@@ -402,14 +413,14 @@ function buildPhoneBadgeSVG(data) {
         return p;
     }).join("") : "";
 
-    const textX = 184;
+    const textX = 182;
     const dotR = 8.5;
-    const titleFontSize = 34;
+    const titleFontSize = 35;
     const legendFontSize = 26;
-    const votesFontSize = 21;
+    const votesFontSize = 22;
 
     const titlePlain = `Moctale • ${data.verdict}`;
-    const headerRight = textX + estimateTextWidth(titlePlain, titleFontSize, true);
+    const headerRight = textX + estimateTextWidth(titlePlain, titleFontSize, true) * 1.06;
 
     let legendSvg = "";
     let legendRight = textX;
@@ -417,7 +428,7 @@ function buildPhoneBadgeSVG(data) {
     if (data.breakdown && data.breakdown.length > 0) {
         const col0 = [data.breakdown[0], data.breakdown[2]].filter(Boolean);
         const col1 = [data.breakdown[1], data.breakdown[3]].filter(Boolean);
-        const itemW = seg => dotR * 2 + 10 + estimateTextWidth(`${seg.name} ${seg.text}`, legendFontSize, false);
+        const itemW = seg => dotR * 2 + 10 + estimateTextWidth(`${seg.name} ${seg.text}`, legendFontSize, true) * 1.06;
         const col0MaxW = col0.length ? Math.max(...col0.map(itemW)) : 0;
         const col1MaxW = col1.length ? Math.max(...col1.map(itemW)) : 0;
         const col1X = textX + col0MaxW + 22;
@@ -425,21 +436,21 @@ function buildPhoneBadgeSVG(data) {
 
         data.breakdown.forEach((seg, i) => {
             const x = i % 2 === 0 ? textX : col1X;
-            const y = i < 2 ? 114 : 160;
+            const y = i < 2 ? 118 : 164;
             const plain = `${seg.name} ${seg.text}`;
             legendSvg += `<circle cx="${x + dotR}" cy="${y - 8}" r="${dotR}" fill="${seg.color}" />`;
             legendSvg += `<text x="${x + dotR * 2 + 10}" y="${y}" fill="#e5e7eb" font-family="sans-serif" font-size="${legendFontSize}" font-weight="600">${escapeXml(plain)}</text>`;
         });
     } else {
         const sub = "Users interested on Moctale";
-        legendRight = textX + estimateTextWidth(sub, legendFontSize, false);
-        legendSvg = `<text x="${textX}" y="124" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
+        legendRight = textX + estimateTextWidth(sub, legendFontSize, false) * 1.06;
+        legendSvg = `<text x="${textX}" y="128" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
     }
 
-    const boxW = Math.ceil(Math.max(headerRight, legendRight, 490) + 26);
-    const scoreFontSize = data.score.length > 3 ? 26 : 34;
+    const boxW = Math.ceil(Math.max(headerRight, legendRight, 480) + 30);
+    const scoreFontSize = data.score.length > 3 ? 26 : 35;
     const votesSvg = data.votes
-        ? `<text x="${arcCx}" y="160" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="${votesFontSize}" font-weight="500">${escapeXml(data.votes)}</text>`
+        ? `<text x="${arcCx}" y="164" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="${votesFontSize}" font-weight="500">${escapeXml(data.votes)}</text>`
         : "";
 
     const svg = Buffer.from(`
@@ -447,9 +458,9 @@ function buildPhoneBadgeSVG(data) {
       <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="20" fill="#12121c" fill-opacity="0.90" stroke="${data.color}" stroke-opacity="0.55" stroke-width="2.5" />
       <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="16" stroke-linecap="round" />
       ${paths}
-      <text x="${arcCx}" y="108" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
+      <text x="${arcCx}" y="110" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
       ${votesSvg}
-      <text x="${textX}" y="60" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}</text>
+      <text x="${textX}" y="62" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}</text>
       ${legendSvg}
     </svg>`);
 
@@ -497,14 +508,14 @@ function buildTitleSVG(title, boxW, centered = false) {
 
 app.get("/meta/:type/:id.json", async (req, res) => {
     const { type, id } = req.params;
-    const phone = isPhoneClient(req);
+    const mobileMeta = isMobileMetaClient(req);
     const ua = String(req.get("user-agent") || "").slice(0, 90);
     res.setHeader("Vary", "User-Agent");
 
     try {
         const upstream = await fetchUpstreamMeta(type, id);
         if (!upstream || !upstream.data || !upstream.data.meta) {
-            console.log(`[META] ${type}/${id} phone=${phone} ua="${ua}" -> passthrough`);
+            console.log(`[META] ${type}/${id} mobileMeta=${mobileMeta} ua="${ua}" -> passthrough`);
             return res.json({ meta: null });
         }
 
@@ -520,17 +531,17 @@ app.get("/meta/:type/:id.json", async (req, res) => {
         ]);
 
         const rating = ratingRes === TIMEOUT ? null : ratingRes;
-        console.log(`[META] ${type}/${id} (${src}) phone=${phone} ua="${ua}" title="${title}" -> ${rating ? `${rating.verdict} ${rating.score}` : (ratingRes === TIMEOUT ? "async" : "unrated")}`);
+        console.log(`[META] ${type}/${id} (${src}) mobileMeta=${mobileMeta} ua="${ua}" title="${title}" -> ${rating ? `${rating.verdict} ${rating.score}` : (ratingRes === TIMEOUT ? "async" : "unrated")}`);
 
         if (rating && rating.url) {
             if (!Array.isArray(data.meta.links)) data.meta.links = [];
             const exists = data.meta.links.some(l => /moctale\.in/i.test(l.url || ""));
             if (!exists) {
-                if (phone) {
-                    // Android mobile only renders built-in categories; inject at front of Genres row
+                if (mobileMeta) {
+                    const existingGenre = data.meta.links.find(l => /^genres?$/i.test(l.category || ""));
                     data.meta.links.unshift({
                         name: `Moctale • ${rating.verdict} ${rating.score} ↗`,
-                        category: "Genres",
+                        category: existingGenre ? existingGenre.category : "Genres",
                         url: rating.url
                     });
                 } else {
@@ -551,9 +562,8 @@ app.get("/meta/:type/:id.json", async (req, res) => {
                 title,
                 imdb: imdbId,
                 year,
-                v: "1.6.0"
+                v: "1.6.1"
             });
-            if (phone) params.set("mode", "phone");
             data.meta.logo = `${host}/logo/${encodeURIComponent(type)}/${encId}.png?${params.toString()}`;
         }
 
@@ -567,7 +577,7 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 app.get("/logo/:type/:id.png", async (req, res) => {
     const { type, id } = req.params;
     const { orig, title, imdb, year } = req.query;
-    const phone = isPhoneClient(req);
+    const phone = isPhoneLogoClient(req);
     const ua = String(req.get("user-agent") || "").slice(0, 90);
     res.setHeader("Vary", "User-Agent");
 
@@ -609,7 +619,7 @@ app.get("/logo/:type/:id.png", async (req, res) => {
             } catch (_) {}
 
             const maxW = phone ? Math.round(boxW * 0.80) : Math.round(boxW * 0.72);
-            const maxH = phone ? 96 : 88;
+            const maxH = phone ? 92 : 88;
             const resized = await sharp(cleanLogo)
                 .resize({ width: maxW, height: maxH, fit: "inside", withoutEnlargement: false })
                 .toBuffer({ resolveWithObject: true });
@@ -647,4 +657,4 @@ app.get("/logo/:type/:id.png", async (req, res) => {
     }
 });
 
-app.listen(PORT, () => console.log(`Moctale Logo Meter v1.6.0 running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Moctale Logo Meter v1.6.1 running on port ${PORT}`));
