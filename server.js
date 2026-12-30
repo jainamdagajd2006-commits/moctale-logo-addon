@@ -1,7 +1,9 @@
-﻿const express = require("express");
+const express = require("express");
 const sharp = require("sharp");
 
 const app = express();
+app.set("trust proxy", 1);
+
 const PORT = process.env.PORT || 7000;
 const ADDON_BASE = "https://temp-moctale-addon.onrender.com";
 
@@ -24,9 +26,9 @@ app.use((req, res, next) => {
 app.get("/manifest.json", (req, res) => {
     res.json({
         id: "community.moctale.logo.meter",
-        version: "1.1.0",
+        version: "1.2.0",
         name: "Moctale Logo Meter",
-        description: "Overlays the 4-color Moctale Meter arc directly below movie and series logos.",
+        description: "Overlays a full-size 4-color Moctale Meter arc directly below movie and series logos.",
         resources: ["meta"],
         types: ["movie", "series"],
         idPrefixes: ["tt"],
@@ -48,7 +50,29 @@ function cleanTitleForSearch(str) {
 }
 
 function formatPct(val) {
-    return val > 0 && val < 1 ? "&lt;1%" : `${Math.round(val)}%`;
+    return val > 0 && val < 1 ? "<1%" : `${Math.round(val)}%`;
+}
+
+function escapeXml(str) {
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+function estimateTextWidth(str, fontSize, isBold = false) {
+    let w = 0;
+    for (const ch of String(str || "")) {
+        if ("ilI.,:;'|! ".includes(ch)) w += 0.34;
+        else if ("rtfj()[]".includes(ch)) w += 0.42;
+        else if ("mwMW".includes(ch)) w += 0.88;
+        else if (ch === "%") w += 0.90;
+        else if (/[A-Z]/.test(ch)) w += 0.68;
+        else if (/[0-9]/.test(ch)) w += 0.62;
+        else w += 0.56;
+    }
+    return w * fontSize * (isBold ? 1.08 : 1.02);
 }
 
 async function fetchStreamsById(type, id, tryBoth = false) {
@@ -182,34 +206,68 @@ async function getMoctaleRating(type, imdbId, title, year) {
     return result;
 }
 
-function buildBadgeSVG(data, width) {
-    const arcPath = "M 16 54 A 36 36 0 0 1 88 54";
-    const arcLen = Math.PI * 36;
+function buildBadgeSVG(data) {
+    const boxH = 150;
+    const arcCx = 84;
+    const arcCy = 104;
+    const arcR = 52;
+    const arcPath = `M ${arcCx - arcR} ${arcCy} A ${arcR} ${arcR} 0 0 1 ${arcCx + arcR} ${arcCy}`;
+    const arcLen = Math.PI * arcR;
+
     const active = data.breakdown.filter(s => s.val > 0);
     const total = active.reduce((s, x) => s + x.val, 0);
-    const gap = active.length > 1 ? 2.5 : 0;
+    const gap = active.length > 1 ? 4.5 : 0;
 
     let offset = 0;
-    const paths = active.map(seg => {
+    const paths = total > 0 ? active.map(seg => {
         const raw = (seg.val / total) * arcLen;
-        const draw = Math.max(raw - gap, 1.5);
-        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="8" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
+        const draw = Math.max(raw - gap, 2);
+        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="13" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
         offset += raw;
         return p;
-    }).join("");
+    }).join("") : "";
 
-    const legend = data.breakdown.map(b => `${b.name} ${b.text}`).join("  •  ");
-    const boxW = Math.min(Math.max(width, 460), 620);
+    const textX = 168;
+    const dotR = 7.5;
+    const itemGap = 24;
+    const titleFontSize = 29;
+    const votesFontSize = 23;
+    const legendFontSize = 22;
 
-    return Buffer.from(`
-    <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="74" viewBox="0 0 ${boxW} 74">
-      <rect x="1" y="1" width="${boxW - 2}" height="72" rx="14" fill="rgba(16,16,26,0.88)" stroke="${data.color}" stroke-opacity="0.55" stroke-width="2" />
-      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="8" stroke-linecap="round" />
+    const titlePlain = `Moctale • ${data.verdict}`;
+    const votesPlain = data.votes || "";
+    const row1W = estimateTextWidth(titlePlain, titleFontSize, true)
+        + (votesPlain ? 14 + estimateTextWidth(votesPlain, votesFontSize, false) : 0);
+
+    let legendSvg = "";
+    let curX = textX;
+    for (let i = 0; i < data.breakdown.length; i++) {
+        const seg = data.breakdown[i];
+        const plain = `${seg.name} ${seg.text}`;
+        const labelW = estimateTextWidth(plain, legendFontSize, false);
+        legendSvg += `<circle cx="${curX + dotR}" cy="98" r="${dotR}" fill="${seg.color}" />`;
+        legendSvg += `<text x="${curX + dotR * 2 + 8}" y="106" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(plain)}</text>`;
+        curX += dotR * 2 + 8 + labelW + (i < data.breakdown.length - 1 ? itemGap : 0);
+    }
+    const row2W = curX - textX;
+
+    const boxW = Math.ceil(Math.max(textX + Math.max(row1W, row2W) + 34, 560));
+    const scoreFontSize = data.score.length > 3 ? 23 : 28;
+    const votesSvg = votesPlain
+        ? `<tspan dx="14" fill="#9ca3af" font-size="${votesFontSize}" font-weight="500">${escapeXml(votesPlain)}</tspan>`
+        : "";
+
+    const svg = Buffer.from(`
+    <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${boxH}" viewBox="0 0 ${boxW} ${boxH}">
+      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="18" fill="#12121c" fill-opacity="0.86" stroke="${data.color}" stroke-opacity="0.45" stroke-width="2.5" />
+      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="13" stroke-linecap="round" />
       ${paths}
-      <text x="52" y="51" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="16" font-weight="800">${data.score}</text>
-      <text x="108" y="31" fill="${data.color}" font-family="sans-serif" font-size="17" font-weight="700">Moctale • ${data.verdict} <tspan fill="#9ca3af" font-size="14" font-weight="500"> ${data.votes}</tspan></text>
-      <text x="108" y="55" fill="#e5e7eb" font-family="sans-serif" font-size="13" font-weight="500">${legend}</text>
+      <text x="${arcCx}" y="100" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
+      <text x="${textX}" y="60" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}${votesSvg}</text>
+      ${legendSvg}
     </svg>`);
+
+    return { svg, boxW, boxH };
 }
 
 app.get("/meta/:type/:id.json", async (req, res) => {
@@ -223,7 +281,8 @@ app.get("/meta/:type/:id.json", async (req, res) => {
             const params = new URLSearchParams({
                 orig: data.meta.logo,
                 title: data.meta.name || "",
-                year: String(data.meta.releaseInfo || data.meta.year || "").slice(0, 4)
+                year: String(data.meta.releaseInfo || data.meta.year || "").slice(0, 4),
+                v: "1.2.0"
             });
             data.meta.logo = `${host}/logo/${type}/${id}.png?${params.toString()}`;
         }
@@ -251,21 +310,32 @@ app.get("/logo/:type/:id.png", async (req, res) => {
             return res.send(logoBuf);
         }
 
-        const meta = await sharp(logoBuf).metadata();
-        const logoW = meta.width || 500;
-        const logoH = meta.height || 200;
-        const badgeSvg = buildBadgeSVG(rating, logoW);
-        const badgeMeta = await sharp(badgeSvg).metadata();
+        let cleanLogo = logoBuf;
+        try {
+            const trimmed = await sharp(logoBuf)
+                .ensureAlpha()
+                .trim({ background: { r: 0, g: 0, b: 0, alpha: 0 }, threshold: 10 })
+                .toBuffer();
+            if (trimmed.length > 0) cleanLogo = trimmed;
+        } catch (_) {}
 
-        const finalW = Math.max(logoW, badgeMeta.width);
-        const finalH = logoH + 18 + badgeMeta.height;
+        const { svg: badgeSvg, boxW, boxH } = buildBadgeSVG(rating);
+
+        const { data: resizedLogo, info: logoInfo } = await sharp(cleanLogo)
+            .resize({ width: boxW, height: 220, fit: "inside", withoutEnlargement: false })
+            .toBuffer({ resolveWithObject: true });
+
+        const logoH = logoInfo.height || 180;
+        const gap = 20;
+        const finalW = boxW;
+        const finalH = logoH + gap + boxH;
 
         const out = await sharp({
             create: { width: finalW, height: finalH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
         })
         .composite([
-            { input: logoBuf, top: 0, left: 0 },
-            { input: badgeSvg, top: logoH + 18, left: 0 }
+            { input: resizedLogo, top: 0, left: 0 },
+            { input: badgeSvg, top: logoH + gap, left: 0 }
         ])
         .png()
         .toBuffer();
@@ -278,4 +348,4 @@ app.get("/logo/:type/:id.png", async (req, res) => {
     }
 });
 
-app.listen(PORT, () => console.log(`Moctale Logo Meter v1.1.0 running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Moctale Logo Meter v1.2.0 running on port ${PORT}`));
