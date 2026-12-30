@@ -6,6 +6,12 @@ app.set("trust proxy", 1);
 
 const PORT = process.env.PORT || 7000;
 const ADDON_BASE = "https://temp-moctale-addon.onrender.com";
+const KITSU_BASE = "https://anime-kitsu.strem.fun";
+const UPSTREAM_META_BASE = (process.env.UPSTREAM_META_URL || "")
+    .trim()
+    .replace(/^stremio:\/\//i, "https://")
+    .replace(/\/manifest\.json$/i, "")
+    .replace(/\/+$/, "");
 
 const TITLE_ALIASES = { "punjab 95": "Satluj" };
 const SEGMENTS = [
@@ -15,7 +21,7 @@ const SEGMENTS = [
     { key: "perfection", name: "Perfection", color: "#a855f7", rx: /Perfection:\s*(\d+(?:\.\d+)?)%/i }
 ];
 
-const ratingCache = new Map();
+const ratingCache = new Map(); // key -> { value, expires }
 
 app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -26,12 +32,12 @@ app.use((req, res, next) => {
 app.get("/manifest.json", (req, res) => {
     res.json({
         id: "community.moctale.logo.meter",
-        version: "1.2.0",
+        version: "1.3.1",
         name: "Moctale Logo Meter",
-        description: "Overlays a full-size 4-color Moctale Meter arc directly below movie and series logos.",
+        description: "Overlays a large 4-color Moctale Meter arc directly below movie, series, and anime logos.",
         resources: ["meta"],
-        types: ["movie", "series"],
-        idPrefixes: ["tt"],
+        types: ["movie", "series", "anime", "Anime.Series", "Anime.Movie"],
+        idPrefixes: ["tt", "kitsu:", "mal:", "anilist:", "anidb:", "tmdb:", "tvdb:", "imdb:"],
         catalogs: []
     });
 });
@@ -58,14 +64,15 @@ function escapeXml(str) {
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&apos;");
 }
 
 function estimateTextWidth(str, fontSize, isBold = false) {
     let w = 0;
     for (const ch of String(str || "")) {
         if ("ilI.,:;'|! ".includes(ch)) w += 0.34;
-        else if ("rtfj()[]".includes(ch)) w += 0.42;
+        else if ("rtfj()[]•".includes(ch)) w += 0.42;
         else if ("mwMW".includes(ch)) w += 0.88;
         else if (ch === "%") w += 0.90;
         else if (/[A-Z]/.test(ch)) w += 0.68;
@@ -73,6 +80,62 @@ function estimateTextWidth(str, fontSize, isBold = false) {
         else w += 0.56;
     }
     return w * fontSize * (isBold ? 1.08 : 1.02);
+}
+
+function extractImdbId(rawId, meta) {
+    const fromId = String(rawId || "").match(/(tt\d+)/);
+    if (fromId) return fromId[1];
+    if (meta && meta.imdb_id) {
+        const m = String(meta.imdb_id).match(/(tt\d+)/);
+        if (m) return m[1];
+    }
+    if (meta && Array.isArray(meta.links)) {
+        for (const l of meta.links) {
+            const m = String(l.url || "").match(/imdb\.com\/title\/(tt\d+)/i);
+            if (m) return m[1];
+        }
+    }
+    return "";
+}
+
+async function fetchJson(url, options = {}) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 7500);
+    try {
+        const r = await fetch(url, { ...options, signal: ctrl.signal });
+        if (!r.ok) return null;
+        return await r.json();
+    } catch (_) {
+        return null;
+    } finally {
+        clearTimeout(t);
+    }
+}
+
+async function fetchUpstreamMeta(type, id) {
+    const encType = encodeURIComponent(type);
+    const encId = encodeURIComponent(id).replace(/%3A/gi, ":");
+    const isMovie = String(type).toLowerCase().includes("movie");
+    const urls = [];
+
+    if (UPSTREAM_META_BASE) {
+        urls.push({ src: "upstream", url: `${UPSTREAM_META_BASE}/meta/${encType}/${encId}.json` });
+    }
+    if (id.startsWith("kitsu:")) {
+        urls.push({ src: "kitsu", url: `${KITSU_BASE}/meta/${encType}/${encId}.json` });
+        if (type !== "anime") urls.push({ src: "kitsu", url: `${KITSU_BASE}/meta/anime/${encId}.json` });
+        if (type !== "series") urls.push({ src: "kitsu", url: `${KITSU_BASE}/meta/series/${encId}.json` });
+    }
+    if (/^(imdb:)?tt\d+/.test(id)) {
+        const tt = id.match(/(tt\d+)/)[1];
+        urls.push({ src: "cinemeta", url: `https://v3-cinemeta.strem.io/meta/${isMovie ? "movie" : "series"}/${tt}.json` });
+    }
+
+    for (const item of urls) {
+        const data = await fetchJson(item.url);
+        if (data && data.meta) return { data, src: item.src };
+    }
+    return null;
 }
 
 async function fetchStreamsById(type, id, tryBoth = false) {
@@ -83,12 +146,8 @@ async function fetchStreamsById(type, id, tryBoth = false) {
     if (tryBoth) eps = type === "series" ? [...sEps, ...mEps] : [...mEps, ...sEps];
 
     for (const ep of eps) {
-        try {
-            const r = await fetch(ep);
-            if (!r.ok) continue;
-            const d = await r.json();
-            if (d.streams && d.streams.length > 0) return d.streams;
-        } catch (_) {}
+        const d = await fetchJson(ep);
+        if (d && d.streams && d.streams.length > 0) return d.streams;
     }
     return [];
 }
@@ -96,38 +155,30 @@ async function fetchStreamsById(type, id, tryBoth = false) {
 async function findImdbViaCinemeta(title, type) {
     const q = cleanTitleForSearch(title);
     if (!q || q.length < 2) return null;
-    try {
-        const r = await fetch(`https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(q)}.json`);
-        if (!r.ok) return null;
-        const d = await r.json();
-        const metas = (d && d.metas) || [];
-        const normQ = normalizeTitle(q);
-        const exact = metas.find(m => normalizeTitle(m.name) === normQ && /^tt\d+$/.test(m.id || ""));
-        if (exact) return exact.id;
-        const starts = metas.find(m => normalizeTitle(m.name).startsWith(normQ) && /^tt\d+$/.test(m.id || ""));
-        return starts ? starts.id : null;
-    } catch (_) { return null; }
+    const d = await fetchJson(`https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(q)}.json`);
+    const metas = (d && d.metas) || [];
+    const normQ = normalizeTitle(q);
+    const exact = metas.find(m => normalizeTitle(m.name) === normQ && /^tt\d+$/.test(m.id || ""));
+    if (exact) return exact.id;
+    const starts = metas.find(m => normalizeTitle(m.name).startsWith(normQ) && /^tt\d+$/.test(m.id || ""));
+    return starts ? starts.id : null;
 }
 
 async function getAniListEnglishTitle(title) {
     const q = cleanTitleForSearch(title);
     if (!q) return "";
-    try {
-        const r = await fetch("https://graphql.anilist.co", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({
-                query: "query ($s: String) { Media(search: $s, type: ANIME) { title { english } } }",
-                variables: { s: q }
-            })
-        });
-        if (!r.ok) return "";
-        const d = await r.json();
-        return (d?.data?.Media?.title?.english || "").trim();
-    } catch (_) { return ""; }
+    const d = await fetchJson("https://graphql.anilist.co", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+            query: "query ($s: String) { Media(search: $s, type: ANIME) { title { english } } }",
+            variables: { s: q }
+        })
+    });
+    return (d?.data?.Media?.title?.english || "").trim();
 }
 
-async function searchMoctale(titles, type, year) {
+async function searchMoctale(titles, prefType, year) {
     const tried = new Set();
     for (const raw of titles) {
         if (!raw) continue;
@@ -142,51 +193,57 @@ async function searchMoctale(titles, type, year) {
             const normQ = normalizeTitle(q);
             if (!normQ || tried.has(normQ)) continue;
             tried.add(normQ);
-            try {
-                const r = await fetch(`${ADDON_BASE}/catalog/movie/moctale_search.json?search=${encodeURIComponent(q)}`);
-                if (!r.ok) continue;
-                const d = await r.json();
-                const metas = d.metas || [];
-                const exacts = metas.filter(m => {
-                    const n = normalizeTitle(m.name);
-                    const nb = normalizeTitle((m.name || "").split(/[:\-–—(]/)[0]);
-                    return n === normQ || (nb === normQ && normQ.length >= 3);
-                });
-                if (exacts.length === 0) continue;
-                const matchYear = m => year && (String(m.year || m.releaseInfo || "").includes(year) || String(m.id || "").endsWith(`-${year}`));
-                const pick = exacts.find(m => m.type === type && matchYear(m)) || exacts.find(matchYear) || exacts.find(m => m.type === type) || exacts[0];
-                return { id: pick.id, type: pick.type || type };
-            } catch (_) {}
+            const d = await fetchJson(`${ADDON_BASE}/catalog/movie/moctale_search.json?search=${encodeURIComponent(q)}`);
+            const metas = (d && d.metas) || [];
+            const exacts = metas.filter(m => {
+                const n = normalizeTitle(m.name);
+                const nb = normalizeTitle((m.name || "").split(/[:\-–—(]/)[0]);
+                return n === normQ || (nb === normQ && normQ.length >= 3);
+            });
+            if (exacts.length === 0) continue;
+            const matchYear = m => year && (String(m.year || m.releaseInfo || "").includes(year) || String(m.id || "").endsWith(`-${year}`));
+            const pick = exacts.find(m => m.type === prefType && matchYear(m))
+                || exacts.find(matchYear)
+                || exacts.find(m => m.type === prefType)
+                || exacts[0];
+            return { id: pick.id, type: pick.type || prefType };
         }
     }
     return null;
 }
 
-async function getMoctaleRating(type, imdbId, title, year) {
-    const key = `${type}:${imdbId}`;
-    if (ratingCache.has(key)) return ratingCache.get(key);
+async function getMoctaleRating(type, rawId, imdbId, title, year) {
+    const key = `${type}:${rawId}:${imdbId}`;
+    const cached = ratingCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.value;
 
-    let streams = await fetchStreamsById(type, imdbId, false);
+    const lookupType = String(type || "").toLowerCase().includes("movie") ? "movie" : "series";
+    const isAnime = String(type || "").toLowerCase().includes("anime") || !rawId.startsWith("tt");
+    let streams = [];
     let englishTitle = "";
 
+    if (imdbId && /^tt\d+$/.test(imdbId)) {
+        streams = await fetchStreamsById(lookupType, imdbId, isAnime);
+    }
+
     if (streams.length === 0 && title) {
-        let cmImdb = await findImdbViaCinemeta(title, type);
+        let cmImdb = await findImdbViaCinemeta(title, lookupType);
         if (!cmImdb) {
             englishTitle = await getAniListEnglishTitle(title);
-            if (englishTitle) cmImdb = await findImdbViaCinemeta(englishTitle, type);
+            if (englishTitle) cmImdb = await findImdbViaCinemeta(englishTitle, lookupType);
         }
         if (cmImdb && cmImdb !== imdbId) {
-            streams = await fetchStreamsById(type, cmImdb, true);
+            streams = await fetchStreamsById(lookupType, cmImdb, true);
         }
     }
 
     if (streams.length === 0 && title) {
         const searchTitles = englishTitle ? [englishTitle, title] : [title];
-        const found = await searchMoctale(searchTitles, type, year);
+        const found = await searchMoctale(searchTitles, lookupType, year);
         if (found) streams = await fetchStreamsById(found.type, found.id, true);
     }
 
-    const meterStream = streams.find(s => (s.name || "").toLowerCase().includes("meter")) || streams[0];
+    const meterStream = streams.find(s => /meter|interest/i.test(s.name || "")) || streams[0];
     const desc = meterStream ? (meterStream.description || "") : "";
     const voteMatch = desc.match(/([\d.,]+[kKmM]?\s*votes?)/i);
     const votes = voteMatch ? voteMatch[1] : "";
@@ -201,20 +258,26 @@ async function getMoctaleRating(type, imdbId, title, year) {
     if (breakdown.length > 0) {
         const top = breakdown.reduce((a, b) => (b.val > a.val ? b : a));
         result = { score: top.text, verdict: top.name, votes, color: top.color, breakdown };
+    } else {
+        const intMatch = desc.match(/([\d.,]+[kKmM]?)\s*(?:users?\s*)?interested/i);
+        if (intMatch) {
+            result = { score: intMatch[1], verdict: "Interested", votes: "Unreleased", color: "#38bdf8", breakdown: [] };
+        }
     }
-    ratingCache.set(key, result);
+
+    ratingCache.set(key, { value: result, expires: Date.now() + (result ? 6 * 3600e3 : 10 * 60e3) });
     return result;
 }
 
 function buildBadgeSVG(data) {
-    const boxH = 150;
-    const arcCx = 84;
-    const arcCy = 104;
-    const arcR = 52;
+    const boxH = 186;
+    const arcCx = 94;
+    const arcCy = 108;
+    const arcR = 58;
     const arcPath = `M ${arcCx - arcR} ${arcCy} A ${arcR} ${arcR} 0 0 1 ${arcCx + arcR} ${arcCy}`;
     const arcLen = Math.PI * arcR;
 
-    const active = data.breakdown.filter(s => s.val > 0);
+    const active = (data.breakdown || []).filter(s => s.val > 0);
     const total = active.reduce((s, x) => s + x.val, 0);
     const gap = active.length > 1 ? 4.5 : 0;
 
@@ -222,120 +285,195 @@ function buildBadgeSVG(data) {
     const paths = total > 0 ? active.map(seg => {
         const raw = (seg.val / total) * arcLen;
         const draw = Math.max(raw - gap, 2);
-        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="13" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
+        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="15" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
         offset += raw;
         return p;
     }).join("") : "";
 
-    const textX = 168;
-    const dotR = 7.5;
-    const itemGap = 24;
-    const titleFontSize = 29;
-    const votesFontSize = 23;
-    const legendFontSize = 22;
+    const textX = 186;
+    const dotR = 8;
+    const titleFontSize = 32;
+    const legendFontSize = 25;
+    const votesFontSize = 20;
 
     const titlePlain = `Moctale • ${data.verdict}`;
-    const votesPlain = data.votes || "";
-    const row1W = estimateTextWidth(titlePlain, titleFontSize, true)
-        + (votesPlain ? 14 + estimateTextWidth(votesPlain, votesFontSize, false) : 0);
+    const headerRight = textX + estimateTextWidth(titlePlain, titleFontSize, true);
 
     let legendSvg = "";
-    let curX = textX;
-    for (let i = 0; i < data.breakdown.length; i++) {
-        const seg = data.breakdown[i];
-        const plain = `${seg.name} ${seg.text}`;
-        const labelW = estimateTextWidth(plain, legendFontSize, false);
-        legendSvg += `<circle cx="${curX + dotR}" cy="98" r="${dotR}" fill="${seg.color}" />`;
-        legendSvg += `<text x="${curX + dotR * 2 + 8}" y="106" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(plain)}</text>`;
-        curX += dotR * 2 + 8 + labelW + (i < data.breakdown.length - 1 ? itemGap : 0);
-    }
-    const row2W = curX - textX;
+    let legendRight = textX;
 
-    const boxW = Math.ceil(Math.max(textX + Math.max(row1W, row2W) + 34, 560));
-    const scoreFontSize = data.score.length > 3 ? 23 : 28;
-    const votesSvg = votesPlain
-        ? `<tspan dx="14" fill="#9ca3af" font-size="${votesFontSize}" font-weight="500">${escapeXml(votesPlain)}</tspan>`
+    if (data.breakdown && data.breakdown.length > 0) {
+        const col0 = [data.breakdown[0], data.breakdown[2]].filter(Boolean);
+        const col1 = [data.breakdown[1], data.breakdown[3]].filter(Boolean);
+        const itemW = seg => dotR * 2 + 10 + estimateTextWidth(`${seg.name} ${seg.text}`, legendFontSize, false);
+        const col0MaxW = col0.length ? Math.max(...col0.map(itemW)) : 0;
+        const col1MaxW = col1.length ? Math.max(...col1.map(itemW)) : 0;
+        const col1X = textX + col0MaxW + 26;
+        legendRight = col1.length ? col1X + col1MaxW : textX + col0MaxW;
+
+        data.breakdown.forEach((seg, i) => {
+            const x = i % 2 === 0 ? textX : col1X;
+            const y = i < 2 ? 108 : 152;
+            const plain = `${seg.name} ${seg.text}`;
+            legendSvg += `<circle cx="${x + dotR}" cy="${y - 8}" r="${dotR}" fill="${seg.color}" />`;
+            legendSvg += `<text x="${x + dotR * 2 + 10}" y="${y}" fill="#e5e7eb" font-family="sans-serif" font-size="${legendFontSize}" font-weight="600">${escapeXml(plain)}</text>`;
+        });
+    } else {
+        const sub = "Users interested on Moctale";
+        legendRight = textX + estimateTextWidth(sub, legendFontSize, false);
+        legendSvg = `<text x="${textX}" y="118" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
+    }
+
+    const boxW = Math.ceil(Math.max(headerRight, legendRight, 500) + 28);
+    const scoreFontSize = data.score.length > 3 ? 26 : 34;
+    const votesSvg = data.votes
+        ? `<text x="${arcCx}" y="152" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="${votesFontSize}" font-weight="500">${escapeXml(data.votes)}</text>`
         : "";
 
     const svg = Buffer.from(`
     <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${boxH}" viewBox="0 0 ${boxW} ${boxH}">
-      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="18" fill="#12121c" fill-opacity="0.86" stroke="${data.color}" stroke-opacity="0.45" stroke-width="2.5" />
-      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="13" stroke-linecap="round" />
+      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="20" fill="#12121c" fill-opacity="0.88" stroke="${data.color}" stroke-opacity="0.5" stroke-width="2.5" />
+      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="15" stroke-linecap="round" />
       ${paths}
-      <text x="${arcCx}" y="100" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
-      <text x="${textX}" y="60" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}${votesSvg}</text>
+      <text x="${arcCx}" y="104" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
+      ${votesSvg}
+      <text x="${textX}" y="58" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}</text>
       ${legendSvg}
     </svg>`);
 
     return { svg, boxW, boxH };
 }
 
+function buildTitleSVG(title, boxW) {
+    const clean = (title || "").trim();
+    const maxW = boxW - 12;
+    let fontSize = 52;
+    let lines = [clean];
+
+    if (estimateTextWidth(clean, fontSize, true) > maxW) {
+        fontSize = 42;
+        const words = clean.split(/\s+/);
+        lines = [];
+        let cur = "";
+        for (const w of words) {
+            const test = cur ? `${cur} ${w}` : w;
+            if (cur && estimateTextWidth(test, fontSize, true) > maxW && lines.length < 1) {
+                lines.push(cur);
+                cur = w;
+            } else {
+                cur = test;
+            }
+        }
+        if (cur) lines.push(cur);
+    }
+
+    const lineH = Math.round(fontSize * 1.18);
+    const height = lines.length * lineH + 10;
+    const textEls = lines.map((line, idx) =>
+        `<text x="4" y="${Math.round(fontSize + idx * lineH)}" fill="#ffffff" font-family="sans-serif" font-size="${fontSize}" font-weight="800">${escapeXml(line)}</text>`
+    ).join("");
+
+    const svg = Buffer.from(`
+    <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${height}" viewBox="0 0 ${boxW} ${height}">
+      ${textEls}
+    </svg>`);
+
+    return { svg, height };
+}
+
 app.get("/meta/:type/:id.json", async (req, res) => {
     const { type, id } = req.params;
     try {
-        const r = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${id}.json`);
-        if (!r.ok) return res.json({ meta: null });
-        const data = await r.json();
-        if (data.meta && data.meta.logo) {
+        const upstream = await fetchUpstreamMeta(type, id);
+        if (!upstream || !upstream.data || !upstream.data.meta) {
+            console.log(`[META] ${type}/${id} -> no upstream meta`);
+            return res.json({ meta: null });
+        }
+
+        const { data, src } = upstream;
+        const imdbId = extractImdbId(id, data.meta);
+        console.log(`[META] ${type}/${id} (${src}) title="${data.meta.name || ""}" imdb=${imdbId || "none"} logo=${data.meta.logo ? "yes" : "no"}`);
+
+        if (data.meta.logo || data.meta.name) {
             const host = `${req.protocol}://${req.get("host")}`;
+            const encId = encodeURIComponent(id).replace(/%3A/gi, ":");
             const params = new URLSearchParams({
-                orig: data.meta.logo,
+                orig: data.meta.logo || "",
                 title: data.meta.name || "",
+                imdb: imdbId,
                 year: String(data.meta.releaseInfo || data.meta.year || "").slice(0, 4),
-                v: "1.2.0"
+                v: "1.3.1"
             });
-            data.meta.logo = `${host}/logo/${type}/${id}.png?${params.toString()}`;
+            data.meta.logo = `${host}/logo/${encodeURIComponent(type)}/${encId}.png?${params.toString()}`;
         }
         res.json(data);
-    } catch (_) {
+    } catch (e) {
+        console.log(`[META ERR] ${type}/${id}: ${e.message}`);
         res.json({ meta: null });
     }
 });
 
 app.get("/logo/:type/:id.png", async (req, res) => {
     const { type, id } = req.params;
-    const { orig, title, year } = req.query;
-    if (!orig) return res.status(400).end();
+    const { orig, title, imdb, year } = req.query;
 
     try {
         const [imgRes, rating] = await Promise.all([
-            fetch(orig),
-            getMoctaleRating(type, id, title, year)
+            orig ? fetch(orig).catch(() => null) : Promise.resolve(null),
+            getMoctaleRating(type, id, imdb || "", title, year)
         ]);
-        const logoBuf = Buffer.from(await imgRes.arrayBuffer());
 
-        if (!rating) {
-            res.setHeader("Content-Type", "image/png");
-            res.setHeader("Cache-Control", "public, max-age=3600");
-            return res.send(logoBuf);
+        console.log(`[LOGO] ${type}/${id} title="${title || ""}" imdb=${imdb || "none"} -> ${rating ? `${rating.verdict} ${rating.score}` : "no Moctale match"}`);
+
+        let logoBuf = null;
+        if (imgRes && imgRes.ok) {
+            logoBuf = Buffer.from(await imgRes.arrayBuffer());
         }
 
-        let cleanLogo = logoBuf;
-        try {
-            const trimmed = await sharp(logoBuf)
-                .ensureAlpha()
-                .trim({ background: { r: 0, g: 0, b: 0, alpha: 0 }, threshold: 10 })
-                .toBuffer();
-            if (trimmed.length > 0) cleanLogo = trimmed;
-        } catch (_) {}
+        if (!rating) {
+            if (logoBuf) {
+                res.setHeader("Content-Type", "image/png");
+                res.setHeader("Cache-Control", "public, max-age=3600");
+                return res.send(logoBuf);
+            }
+            return res.status(404).end();
+        }
 
         const { svg: badgeSvg, boxW, boxH } = buildBadgeSVG(rating);
+        let topInput;
+        let topH;
 
-        const { data: resizedLogo, info: logoInfo } = await sharp(cleanLogo)
-            .resize({ width: boxW, height: 220, fit: "inside", withoutEnlargement: false })
-            .toBuffer({ resolveWithObject: true });
+        if (logoBuf) {
+            let cleanLogo = logoBuf;
+            try {
+                const trimmed = await sharp(logoBuf)
+                    .ensureAlpha()
+                    .trim({ background: { r: 0, g: 0, b: 0, alpha: 0 }, threshold: 10 })
+                    .toBuffer();
+                if (trimmed.length > 0) cleanLogo = trimmed;
+            } catch (_) {}
 
-        const logoH = logoInfo.height || 180;
-        const gap = 20;
-        const finalW = boxW;
-        const finalH = logoH + gap + boxH;
+            const resized = await sharp(cleanLogo)
+                .resize({ width: boxW, height: 135, fit: "inside", withoutEnlargement: false })
+                .toBuffer({ resolveWithObject: true });
+
+            topInput = resized.data;
+            topH = resized.info.height || 120;
+        } else {
+            const titleGraphic = buildTitleSVG(title, boxW);
+            topInput = titleGraphic.svg;
+            topH = titleGraphic.height;
+        }
+
+        const gap = 14;
+        const finalH = topH + gap + boxH;
 
         const out = await sharp({
-            create: { width: finalW, height: finalH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
+            create: { width: boxW, height: finalH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
         })
         .composite([
-            { input: resizedLogo, top: 0, left: 0 },
-            { input: badgeSvg, top: logoH + gap, left: 0 }
+            { input: topInput, top: 0, left: 0 },
+            { input: badgeSvg, top: topH + gap, left: 0 }
         ])
         .png()
         .toBuffer();
@@ -344,8 +482,9 @@ app.get("/logo/:type/:id.png", async (req, res) => {
         res.setHeader("Cache-Control", "public, max-age=21600");
         res.send(out);
     } catch (_) {
-        res.redirect(orig);
+        if (orig) return res.redirect(orig);
+        res.status(404).end();
     }
 });
 
-app.listen(PORT, () => console.log(`Moctale Logo Meter v1.2.0 running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Moctale Logo Meter v1.3.1 running on port ${PORT}`));
