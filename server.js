@@ -32,9 +32,9 @@ app.use((req, res, next) => {
 app.get("/manifest.json", (req, res) => {
     res.json({
         id: "community.moctale.logo.meter",
-        version: "1.4.0",
+        version: "1.5.0",
         name: "Moctale Logo Meter",
-        description: "Overlays a sleek single-row Moctale Meter arc directly below movie, series, and anime logos.",
+        description: "Overlays an oversized plugin-style Moctale Meter arc below logos and adds a clickable Moctale link.",
         resources: ["meta"],
         types: ["movie", "series", "anime", "Anime.Series", "Anime.Movie"],
         idPrefixes: ["tt", "kitsu:", "mal:", "anilist:", "anidb:", "tmdb:", "tvdb:", "imdb:"],
@@ -71,15 +71,15 @@ function escapeXml(str) {
 function estimateTextWidth(str, fontSize, isBold = false) {
     let w = 0;
     for (const ch of String(str || "")) {
-        if ("ilI.,:;'|! ".includes(ch)) w += 0.34;
-        else if ("rtfj()[]•".includes(ch)) w += 0.42;
-        else if ("mwMW".includes(ch)) w += 0.88;
-        else if (ch === "%") w += 0.90;
-        else if (/[A-Z]/.test(ch)) w += 0.68;
-        else if (/[0-9]/.test(ch)) w += 0.62;
-        else w += 0.56;
+        if ("ilI.,:;'|! ".includes(ch)) w += 0.31;
+        else if ("rtfj()[]•".includes(ch)) w += 0.39;
+        else if ("mwMW".includes(ch)) w += 0.84;
+        else if (ch === "%") w += 0.88;
+        else if (/[A-Z]/.test(ch)) w += 0.64;
+        else if (/[0-9]/.test(ch)) w += 0.58;
+        else w += 0.52;
     }
-    return w * fontSize * (isBold ? 1.08 : 1.02);
+    return w * fontSize * (isBold ? 1.06 : 1.0);
 }
 
 function isBadMeta(meta) {
@@ -132,7 +132,6 @@ async function fetchUpstreamMeta(type, id) {
     const isMovie = String(type).toLowerCase().includes("movie");
     const urls = [];
 
-    // 1. Reliable direct sources first (never 403-block Render)
     if (/^(imdb:)?tt\d+/.test(id)) {
         const tt = id.match(/(tt\d+)/)[1];
         urls.push({ src: "cinemeta", url: `https://v3-cinemeta.strem.io/meta/${isMovie ? "movie" : "series"}/${tt}.json` });
@@ -142,7 +141,6 @@ async function fetchUpstreamMeta(type, id) {
         if (type !== "series") urls.push({ src: "kitsu", url: `${KITSU_BASE}/meta/series/${encId}.json` });
     }
 
-    // 2. Configured upstream (SELection) only as fallback, strictly validated
     if (UPSTREAM_META_BASE) {
         urls.push({ src: "upstream", url: `${UPSTREAM_META_BASE}/meta/${encType}/${encId}.json` });
     }
@@ -259,6 +257,14 @@ async function getMoctaleRating(type, rawId, imdbId, title, year) {
         if (found) streams = await fetchStreamsById(found.type, found.id, true);
     }
 
+    let url = "https://www.moctale.in/explore";
+    for (const s of streams) {
+        if (s.externalUrl && s.externalUrl.includes("moctale.in")) {
+            url = s.externalUrl;
+            break;
+        }
+    }
+
     const meterStream = streams.find(s => /meter|interest/i.test(s.name || "")) || streams[0];
     const desc = meterStream ? (meterStream.description || "") : "";
     const voteMatch = desc.match(/([\d.,]+[kKmM]?\s*votes?)/i);
@@ -273,11 +279,11 @@ async function getMoctaleRating(type, rawId, imdbId, title, year) {
     let result = null;
     if (breakdown.length > 0) {
         const top = breakdown.reduce((a, b) => (b.val > a.val ? b : a));
-        result = { score: top.text, verdict: top.name, votes, color: top.color, breakdown };
+        result = { url, score: top.text, verdict: top.name, votes, color: top.color, breakdown };
     } else {
         const intMatch = desc.match(/([\d.,]+[kKmM]?)\s*(?:users?\s*)?interested/i);
         if (intMatch) {
-            result = { score: intMatch[1], verdict: "Interested", votes: "Unreleased", color: "#38bdf8", breakdown: [] };
+            result = { url, score: intMatch[1], verdict: "Interested", votes: "Unreleased", color: "#38bdf8", breakdown: [] };
         }
     }
 
@@ -286,32 +292,32 @@ async function getMoctaleRating(type, rawId, imdbId, title, year) {
 }
 
 function buildBadgeSVG(data) {
-    const boxH = 112;
-    const arcCx = 74;
-    const arcCy = 84;
-    const arcR = 46;
+    const boxH = 142;
+    const arcCx = 82;
+    const arcCy = 106;
+    const arcR = 56;
     const arcPath = `M ${arcCx - arcR} ${arcCy} A ${arcR} ${arcR} 0 0 1 ${arcCx + arcR} ${arcCy}`;
     const arcLen = Math.PI * arcR;
 
     const active = (data.breakdown || []).filter(s => s.val > 0);
     const total = active.reduce((s, x) => s + x.val, 0);
-    const gap = active.length > 1 ? 3.5 : 0;
+    const gap = active.length > 1 ? 4 : 0;
 
     let offset = 0;
     const paths = total > 0 ? active.map(seg => {
         const raw = (seg.val / total) * arcLen;
         const draw = Math.max(raw - gap, 2);
-        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="11" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
+        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="14" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
         offset += raw;
         return p;
     }).join("") : "";
 
-    const textX = 148;
-    const dotR = 6.5;
-    const itemGap = 18;
-    const titleFontSize = 25;
-    const votesFontSize = 21;
-    const legendFontSize = 20.5;
+    const textX = 162;
+    const dotR = 7;
+    const itemGap = 15;
+    const titleFontSize = 31;
+    const votesFontSize = 24;
+    const legendFontSize = 23;
 
     const titlePlain = `Moctale • ${data.verdict}`;
     const votesPlain = data.votes || "";
@@ -327,30 +333,30 @@ function buildBadgeSVG(data) {
             const seg = data.breakdown[i];
             const plain = `${seg.name} ${seg.text}`;
             const labelW = estimateTextWidth(plain, legendFontSize, false);
-            legendSvg += `<circle cx="${curX + dotR}" cy="77" r="${dotR}" fill="${seg.color}" />`;
-            legendSvg += `<text x="${curX + dotR * 2 + 7}" y="84" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(plain)}</text>`;
+            legendSvg += `<circle cx="${curX + dotR}" cy="96" r="${dotR}" fill="${seg.color}" />`;
+            legendSvg += `<text x="${curX + dotR * 2 + 7}" y="104" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(plain)}</text>`;
             curX += dotR * 2 + 7 + labelW + (i < data.breakdown.length - 1 ? itemGap : 0);
         }
         row2W = curX - textX;
     } else {
         const sub = "Users interested on Moctale";
         row2W = estimateTextWidth(sub, legendFontSize, false);
-        legendSvg = `<text x="${textX}" y="84" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
+        legendSvg = `<text x="${textX}" y="104" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
     }
 
-    const boxW = Math.ceil(Math.max(textX + Math.max(row1W, row2W) + 30, 740));
-    const scoreFontSize = data.score.length > 3 ? 19 : 24;
+    const boxW = Math.ceil(Math.max(textX + Math.max(row1W, row2W) + 34, 560));
+    const scoreFontSize = data.score.length > 3 ? 23 : 30;
     const votesSvg = votesPlain
         ? `<tspan dx="14" fill="#9ca3af" font-size="${votesFontSize}" font-weight="500">${escapeXml(votesPlain)}</tspan>`
         : "";
 
     const svg = Buffer.from(`
     <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${boxH}" viewBox="0 0 ${boxW} ${boxH}">
-      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="16" fill="#12121c" fill-opacity="0.86" stroke="${data.color}" stroke-opacity="0.45" stroke-width="2" />
-      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="11" stroke-linecap="round" />
+      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="18" fill="#12121c" fill-opacity="0.88" stroke="${data.color}" stroke-opacity="0.5" stroke-width="2.5" />
+      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="14" stroke-linecap="round" />
       ${paths}
-      <text x="${arcCx}" y="80" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
-      <text x="${textX}" y="45" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}${votesSvg}</text>
+      <text x="${arcCx}" y="101" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
+      <text x="${textX}" y="58" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}${votesSvg}</text>
       ${legendSvg}
     </svg>`);
 
@@ -360,11 +366,11 @@ function buildBadgeSVG(data) {
 function buildTitleSVG(title, boxW) {
     const clean = (title || "").trim();
     const maxW = boxW - 12;
-    let fontSize = 64;
+    let fontSize = 54;
     let lines = [clean];
 
     if (estimateTextWidth(clean, fontSize, true) > maxW) {
-        fontSize = 50;
+        fontSize = 42;
         const words = clean.split(/\s+/);
         lines = [];
         let cur = "";
@@ -381,7 +387,7 @@ function buildTitleSVG(title, boxW) {
     }
 
     const lineH = Math.round(fontSize * 1.15);
-    const height = lines.length * lineH + 10;
+    const height = lines.length * lineH + 8;
     const textEls = lines.map((line, idx) =>
         `<text x="4" y="${Math.round(fontSize + idx * lineH)}" fill="#ffffff" font-family="sans-serif" font-size="${fontSize}" font-weight="800">${escapeXml(line)}</text>`
     ).join("");
@@ -405,20 +411,43 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 
         const { data, src } = upstream;
         const imdbId = extractImdbId(id, data.meta);
-        console.log(`[META] ${type}/${id} (${src}) title="${data.meta.name || ""}" imdb=${imdbId || "none"}`);
+        const title = data.meta.name || "";
+        const year = String(data.meta.releaseInfo || data.meta.year || "").slice(0, 4);
 
-        if (data.meta.logo || data.meta.name) {
+        const TIMEOUT = Symbol("timeout");
+        const ratingRes = await Promise.race([
+            getMoctaleRating(type, id, imdbId, title, year),
+            new Promise(resolve => setTimeout(() => resolve(TIMEOUT), 4000))
+        ]);
+
+        const rating = ratingRes === TIMEOUT ? null : ratingRes;
+        console.log(`[META] ${type}/${id} (${src}) title="${title}" imdb=${imdbId || "none"} -> ${rating ? `${rating.verdict} ${rating.score}` : (ratingRes === TIMEOUT ? "async" : "unrated")}`);
+
+        if (rating && rating.url) {
+            if (!Array.isArray(data.meta.links)) data.meta.links = [];
+            const exists = data.meta.links.some(l => /moctale/i.test(l.category || "") || /moctale\.in/i.test(l.url || ""));
+            if (!exists) {
+                data.meta.links.push({
+                    name: `Open on Moctale (${rating.verdict} ${rating.score})`,
+                    category: "Moctale",
+                    url: rating.url
+                });
+            }
+        }
+
+        if ((rating || ratingRes === TIMEOUT) && (data.meta.logo || title)) {
             const host = `${req.protocol}://${req.get("host")}`;
             const encId = encodeURIComponent(id).replace(/%3A/gi, ":");
             const params = new URLSearchParams({
                 orig: data.meta.logo || "",
-                title: data.meta.name || "",
+                title,
                 imdb: imdbId,
-                year: String(data.meta.releaseInfo || data.meta.year || "").slice(0, 4),
-                v: "1.4.0"
+                year,
+                v: "1.5.0"
             });
             data.meta.logo = `${host}/logo/${encodeURIComponent(type)}/${encId}.png?${params.toString()}`;
         }
+
         res.json(data);
     } catch (e) {
         console.log(`[META ERR] ${type}/${id}: ${e.message}`);
@@ -435,8 +464,6 @@ app.get("/logo/:type/:id.png", async (req, res) => {
             orig ? fetch(orig).catch(() => null) : Promise.resolve(null),
             getMoctaleRating(type, id, imdb || "", title, year)
         ]);
-
-        console.log(`[LOGO] ${type}/${id} title="${title || ""}" imdb=${imdb || "none"} -> ${rating ? `${rating.verdict} ${rating.score}` : "no Moctale match"}`);
 
         let logoBuf = null;
         if (imgRes && imgRes.ok) {
@@ -467,18 +494,18 @@ app.get("/logo/:type/:id.png", async (req, res) => {
             } catch (_) {}
 
             const resized = await sharp(cleanLogo)
-                .resize({ width: Math.round(boxW * 0.85), height: 190, fit: "inside", withoutEnlargement: false })
+                .resize({ width: Math.round(boxW * 0.72), height: 88, fit: "inside", withoutEnlargement: false })
                 .toBuffer({ resolveWithObject: true });
 
             topInput = resized.data;
-            topH = resized.info.height || 160;
+            topH = resized.info.height || 80;
         } else {
             const titleGraphic = buildTitleSVG(title, boxW);
             topInput = titleGraphic.svg;
             topH = titleGraphic.height;
         }
 
-        const gap = 16;
+        const gap = 10;
         const finalH = topH + gap + boxH;
 
         const out = await sharp({
@@ -500,4 +527,4 @@ app.get("/logo/:type/:id.png", async (req, res) => {
     }
 });
 
-app.listen(PORT, () => console.log(`Moctale Logo Meter v1.4.0 running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Moctale Logo Meter v1.5.0 running on port ${PORT}`));
