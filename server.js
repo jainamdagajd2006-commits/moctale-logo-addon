@@ -32,15 +32,31 @@ app.use((req, res, next) => {
 app.get("/manifest.json", (req, res) => {
     res.json({
         id: "community.moctale.logo.meter",
-        version: "1.5.0",
+        version: "1.6.0",
         name: "Moctale Logo Meter",
-        description: "Overlays an oversized plugin-style Moctale Meter arc below logos and adds a clickable Moctale link.",
+        description: "Overlays a Moctale Meter arc below logos (wide on TV/PC, compact large card on phones) with clickable Moctale links.",
         resources: ["meta"],
         types: ["movie", "series", "anime", "Anime.Series", "Anime.Movie"],
         idPrefixes: ["tt", "kitsu:", "mal:", "anilist:", "anidb:", "tmdb:", "tvdb:", "imdb:"],
         catalogs: []
     });
 });
+
+function isPhoneClient(req) {
+    const mode = String(req.query.mode || "").toLowerCase();
+    if (mode === "phone") return true;
+    if (mode === "tv" || mode === "desktop") return false;
+
+    const ua = String(req.get("user-agent") || "");
+    if (!ua) return false;
+
+    // Never trigger phone mode on PC, browsers on desktop, Fire TV, or Android TV
+    if (/windows|macintosh|x11|cros|electron|aft[a-z0-9]+|amazon|fire\s*tv|fire\s*os|android\s*tv|google\s*tv|smart\s*tv|shield|mibox|bravia|chromecast|\btv\b/i.test(ua)) {
+        return false;
+    }
+
+    return /android|mobile|iphone|ipad|ios/i.test(ua);
+}
 
 function normalizeTitle(str) {
     return (str || "").toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
@@ -291,6 +307,7 @@ async function getMoctaleRating(type, rawId, imdbId, title, year) {
     return result;
 }
 
+// Exact v1.5.0 wide single-row bar for Fire TV & PC (untouched)
 function buildBadgeSVG(data) {
     const boxH = 142;
     const arcCx = 82;
@@ -363,7 +380,83 @@ function buildBadgeSVG(data) {
     return { svg, boxW, boxH };
 }
 
-function buildTitleSVG(title, boxW) {
+// Compact large 2x2 card strictly for portrait phone screens
+function buildPhoneBadgeSVG(data) {
+    const boxH = 196;
+    const arcCx = 94;
+    const arcCy = 112;
+    const arcR = 60;
+    const arcPath = `M ${arcCx - arcR} ${arcCy} A ${arcR} ${arcR} 0 0 1 ${arcCx + arcR} ${arcCy}`;
+    const arcLen = Math.PI * arcR;
+
+    const active = (data.breakdown || []).filter(s => s.val > 0);
+    const total = active.reduce((s, x) => s + x.val, 0);
+    const gap = active.length > 1 ? 4.5 : 0;
+
+    let offset = 0;
+    const paths = total > 0 ? active.map(seg => {
+        const raw = (seg.val / total) * arcLen;
+        const draw = Math.max(raw - gap, 2);
+        const p = `<path d="${arcPath}" fill="none" stroke="${seg.color}" stroke-width="16" stroke-linecap="butt" stroke-dasharray="${draw.toFixed(2)} ${arcLen.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" />`;
+        offset += raw;
+        return p;
+    }).join("") : "";
+
+    const textX = 184;
+    const dotR = 8.5;
+    const titleFontSize = 34;
+    const legendFontSize = 26;
+    const votesFontSize = 21;
+
+    const titlePlain = `Moctale • ${data.verdict}`;
+    const headerRight = textX + estimateTextWidth(titlePlain, titleFontSize, true);
+
+    let legendSvg = "";
+    let legendRight = textX;
+
+    if (data.breakdown && data.breakdown.length > 0) {
+        const col0 = [data.breakdown[0], data.breakdown[2]].filter(Boolean);
+        const col1 = [data.breakdown[1], data.breakdown[3]].filter(Boolean);
+        const itemW = seg => dotR * 2 + 10 + estimateTextWidth(`${seg.name} ${seg.text}`, legendFontSize, false);
+        const col0MaxW = col0.length ? Math.max(...col0.map(itemW)) : 0;
+        const col1MaxW = col1.length ? Math.max(...col1.map(itemW)) : 0;
+        const col1X = textX + col0MaxW + 22;
+        legendRight = col1.length ? col1X + col1MaxW : textX + col0MaxW;
+
+        data.breakdown.forEach((seg, i) => {
+            const x = i % 2 === 0 ? textX : col1X;
+            const y = i < 2 ? 114 : 160;
+            const plain = `${seg.name} ${seg.text}`;
+            legendSvg += `<circle cx="${x + dotR}" cy="${y - 8}" r="${dotR}" fill="${seg.color}" />`;
+            legendSvg += `<text x="${x + dotR * 2 + 10}" y="${y}" fill="#e5e7eb" font-family="sans-serif" font-size="${legendFontSize}" font-weight="600">${escapeXml(plain)}</text>`;
+        });
+    } else {
+        const sub = "Users interested on Moctale";
+        legendRight = textX + estimateTextWidth(sub, legendFontSize, false);
+        legendSvg = `<text x="${textX}" y="124" fill="#d1d5db" font-family="sans-serif" font-size="${legendFontSize}" font-weight="500">${escapeXml(sub)}</text>`;
+    }
+
+    const boxW = Math.ceil(Math.max(headerRight, legendRight, 490) + 26);
+    const scoreFontSize = data.score.length > 3 ? 26 : 34;
+    const votesSvg = data.votes
+        ? `<text x="${arcCx}" y="160" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="${votesFontSize}" font-weight="500">${escapeXml(data.votes)}</text>`
+        : "";
+
+    const svg = Buffer.from(`
+    <svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${boxH}" viewBox="0 0 ${boxW} ${boxH}">
+      <rect x="2" y="2" width="${boxW - 4}" height="${boxH - 4}" rx="20" fill="#12121c" fill-opacity="0.90" stroke="${data.color}" stroke-opacity="0.55" stroke-width="2.5" />
+      <path d="${arcPath}" fill="none" stroke="#2e2e40" stroke-width="16" stroke-linecap="round" />
+      ${paths}
+      <text x="${arcCx}" y="108" text-anchor="middle" fill="${data.color}" font-family="sans-serif" font-size="${scoreFontSize}" font-weight="800">${escapeXml(data.score)}</text>
+      ${votesSvg}
+      <text x="${textX}" y="60" fill="${data.color}" font-family="sans-serif" font-size="${titleFontSize}" font-weight="700">${escapeXml(titlePlain)}</text>
+      ${legendSvg}
+    </svg>`);
+
+    return { svg, boxW, boxH };
+}
+
+function buildTitleSVG(title, boxW, centered = false) {
     const clean = (title || "").trim();
     const maxW = boxW - 12;
     let fontSize = 54;
@@ -388,8 +481,10 @@ function buildTitleSVG(title, boxW) {
 
     const lineH = Math.round(fontSize * 1.15);
     const height = lines.length * lineH + 8;
+    const xPos = centered ? Math.round(boxW / 2) : 4;
+    const anchor = centered ? ' text-anchor="middle"' : "";
     const textEls = lines.map((line, idx) =>
-        `<text x="4" y="${Math.round(fontSize + idx * lineH)}" fill="#ffffff" font-family="sans-serif" font-size="${fontSize}" font-weight="800">${escapeXml(line)}</text>`
+        `<text x="${xPos}" y="${Math.round(fontSize + idx * lineH)}"${anchor} fill="#ffffff" font-family="sans-serif" font-size="${fontSize}" font-weight="800">${escapeXml(line)}</text>`
     ).join("");
 
     const svg = Buffer.from(`
@@ -402,10 +497,14 @@ function buildTitleSVG(title, boxW) {
 
 app.get("/meta/:type/:id.json", async (req, res) => {
     const { type, id } = req.params;
+    const phone = isPhoneClient(req);
+    const ua = String(req.get("user-agent") || "").slice(0, 90);
+    res.setHeader("Vary", "User-Agent");
+
     try {
         const upstream = await fetchUpstreamMeta(type, id);
         if (!upstream || !upstream.data || !upstream.data.meta) {
-            console.log(`[META] ${type}/${id} -> passthrough (no valid upstream)`);
+            console.log(`[META] ${type}/${id} phone=${phone} ua="${ua}" -> passthrough`);
             return res.json({ meta: null });
         }
 
@@ -421,17 +520,26 @@ app.get("/meta/:type/:id.json", async (req, res) => {
         ]);
 
         const rating = ratingRes === TIMEOUT ? null : ratingRes;
-        console.log(`[META] ${type}/${id} (${src}) title="${title}" imdb=${imdbId || "none"} -> ${rating ? `${rating.verdict} ${rating.score}` : (ratingRes === TIMEOUT ? "async" : "unrated")}`);
+        console.log(`[META] ${type}/${id} (${src}) phone=${phone} ua="${ua}" title="${title}" -> ${rating ? `${rating.verdict} ${rating.score}` : (ratingRes === TIMEOUT ? "async" : "unrated")}`);
 
         if (rating && rating.url) {
             if (!Array.isArray(data.meta.links)) data.meta.links = [];
-            const exists = data.meta.links.some(l => /moctale/i.test(l.category || "") || /moctale\.in/i.test(l.url || ""));
+            const exists = data.meta.links.some(l => /moctale\.in/i.test(l.url || ""));
             if (!exists) {
-                data.meta.links.push({
-                    name: `Open on Moctale (${rating.verdict} ${rating.score})`,
-                    category: "Moctale",
-                    url: rating.url
-                });
+                if (phone) {
+                    // Android mobile only renders built-in categories; inject at front of Genres row
+                    data.meta.links.unshift({
+                        name: `Moctale • ${rating.verdict} ${rating.score} ↗`,
+                        category: "Genres",
+                        url: rating.url
+                    });
+                } else {
+                    data.meta.links.push({
+                        name: `Open on Moctale (${rating.verdict} ${rating.score})`,
+                        category: "Moctale",
+                        url: rating.url
+                    });
+                }
             }
         }
 
@@ -443,8 +551,9 @@ app.get("/meta/:type/:id.json", async (req, res) => {
                 title,
                 imdb: imdbId,
                 year,
-                v: "1.5.0"
+                v: "1.6.0"
             });
+            if (phone) params.set("mode", "phone");
             data.meta.logo = `${host}/logo/${encodeURIComponent(type)}/${encId}.png?${params.toString()}`;
         }
 
@@ -458,12 +567,17 @@ app.get("/meta/:type/:id.json", async (req, res) => {
 app.get("/logo/:type/:id.png", async (req, res) => {
     const { type, id } = req.params;
     const { orig, title, imdb, year } = req.query;
+    const phone = isPhoneClient(req);
+    const ua = String(req.get("user-agent") || "").slice(0, 90);
+    res.setHeader("Vary", "User-Agent");
 
     try {
         const [imgRes, rating] = await Promise.all([
             orig ? fetch(orig).catch(() => null) : Promise.resolve(null),
             getMoctaleRating(type, id, imdb || "", title, year)
         ]);
+
+        console.log(`[LOGO] ${type}/${id} phone=${phone} ua="${ua}" -> ${rating ? `${rating.verdict} ${rating.score}` : "unrated"}`);
 
         let logoBuf = null;
         if (imgRes && imgRes.ok) {
@@ -479,9 +593,10 @@ app.get("/logo/:type/:id.png", async (req, res) => {
             return res.status(404).end();
         }
 
-        const { svg: badgeSvg, boxW, boxH } = buildBadgeSVG(rating);
+        const { svg: badgeSvg, boxW, boxH } = phone ? buildPhoneBadgeSVG(rating) : buildBadgeSVG(rating);
         let topInput;
         let topH;
+        let topLeft = 0;
 
         if (logoBuf) {
             let cleanLogo = logoBuf;
@@ -493,26 +608,31 @@ app.get("/logo/:type/:id.png", async (req, res) => {
                 if (trimmed.length > 0) cleanLogo = trimmed;
             } catch (_) {}
 
+            const maxW = phone ? Math.round(boxW * 0.80) : Math.round(boxW * 0.72);
+            const maxH = phone ? 96 : 88;
             const resized = await sharp(cleanLogo)
-                .resize({ width: Math.round(boxW * 0.72), height: 88, fit: "inside", withoutEnlargement: false })
+                .resize({ width: maxW, height: maxH, fit: "inside", withoutEnlargement: false })
                 .toBuffer({ resolveWithObject: true });
 
             topInput = resized.data;
             topH = resized.info.height || 80;
+            if (phone && resized.info.width) {
+                topLeft = Math.max(0, Math.round((boxW - resized.info.width) / 2));
+            }
         } else {
-            const titleGraphic = buildTitleSVG(title, boxW);
+            const titleGraphic = buildTitleSVG(title, boxW, phone);
             topInput = titleGraphic.svg;
             topH = titleGraphic.height;
         }
 
-        const gap = 10;
+        const gap = phone ? 12 : 10;
         const finalH = topH + gap + boxH;
 
         const out = await sharp({
             create: { width: boxW, height: finalH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } }
         })
         .composite([
-            { input: topInput, top: 0, left: 0 },
+            { input: topInput, top: 0, left: topLeft },
             { input: badgeSvg, top: topH + gap, left: 0 }
         ])
         .png()
@@ -527,4 +647,4 @@ app.get("/logo/:type/:id.png", async (req, res) => {
     }
 });
 
-app.listen(PORT, () => console.log(`Moctale Logo Meter v1.5.0 running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Moctale Logo Meter v1.6.0 running on port ${PORT}`));
